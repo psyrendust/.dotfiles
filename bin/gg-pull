@@ -5,55 +5,122 @@
 # switching to it.
 #-------------------------------------------------------------------------------
 
-set -e
+set -euo pipefail
 
 # Define flags
 BRANCH_FLAG=("-b" "--branch")
 UPDATE_FLAG=("-u" "--update" "-r" "--refresh")
+HELP_FLAG=("-h" "--help")
 ALL_FLAGS=($BRANCH_FLAG $UPDATE_FLAG)
 
-sourceBranch=""
-destinationBranch="$(git-current-branch)";
-isWorktree=""
+usage() {
+  cat <<'EOF'
+Usage: gg-pull [option [branch]]
 
-if [[ "$(git rev-parse --git-dir)" != "$(git rev-parse --git-common-dir)" ]]; then
-  isWorktree="yes"
+Options:
+  (no args)                 Fetch and rebase the current branch from origin
+  -b, --branch [branch]     Update a branch from origin without switching to it
+  -u, --update, -r, --refresh [branch]
+                            Update a branch from origin and rebase the current branch onto it
+  -h, --help                Show this help message
+EOF
+}
+
+# Fetch from origin without touching FETCH_HEAD, then rebase onto the
+# remote-tracking ref. Avoids the concurrent git-fetch FETCH_HEAD race
+# ("fatal: Cannot rebase onto multiple branches.").
+pull_rebase_branch() {
+  local branch="$1"
+  local remote_ref="refs/remotes/origin/${branch}"
+  local old_fork_point=""
+
+  # Capture fork point before updating the remote-tracking ref so a force-pushed
+  # upstream only replays local commits, matching `git pull --rebase`.
+  old_fork_point=$(git merge-base --fork-point "$remote_ref" HEAD 2>/dev/null || true)
+
+  git fetch --no-write-fetch-head origin "+refs/heads/${branch}:${remote_ref}"
+
+  if [[ -n "$old_fork_point" ]]; then
+    git rebase --onto "$remote_ref" "$old_fork_point"
+  else
+    git rebase "$remote_ref"
+  fi
+}
+
+flag="${1:-}"
+
+if (( $# > 0 )) && (( $HELP_FLAG[(Ie)$flag] )); then
+  usage
+  exit 0
 fi
 
-# Check if an arg has been passed and it matches one of our flags
-if (( $ALL_FLAGS[(Ie)$1] )); then
-  # Get the source branch from our local branches using fzf
-  sourceBranch=$(getgitbranch --header="Select a source branch to rebase onto ${destinationBranch}")
+if (( $# > 0 )) && (( ! $ALL_FLAGS[(Ie)$flag] )); then
+  chalk -t "[{red GGPULL}] {red unknown option:} {cyan $flag}" >&2
+  usage >&2
+  exit 1
+fi
+
+if (( $# > 2 )); then
+  chalk -t "[{red GGPULL}] {red too many arguments}" >&2
+  usage >&2
+  exit 1
+fi
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  chalk -t "[{red GGPULL}] {red not inside a git repository}" >&2
+  exit 1
+fi
+
+destinationBranch="$(git symbolic-ref --quiet --short HEAD 2>/dev/null || true)"
+
+if (( $# > 0 )); then
+  isUpdate=""
+  if (( $UPDATE_FLAG[(Ie)$flag] )); then
+    isUpdate="yes"
+  fi
+
+  sourceBranch="${2:-}"
   if [[ -z "$sourceBranch" ]]; then
-    exit;
+    if [[ -n "$isUpdate" ]]; then
+      header="Select a source branch to rebase ${destinationBranch:-HEAD} onto"
+    else
+      header="Select a branch to update"
+    fi
+    sourceBranch="$(getgitbranch --header="$header" || true)"
+    if [[ -z "$sourceBranch" ]]; then
+      exit 0
+    fi
   fi
 
-  if [[ -n "$isWorktree" ]]; then
-    # Update a different branch without switching to it
-    # Worktrees don't allow updating a different worktree branch, so we need
-    # use a subprocess to cd to that folder and do a git fetch
+  sourceBranchPath="$(git-worktree-branch-path "$sourceBranch")"
+
+  if [[ "$sourceBranch" == "$destinationBranch" ]]; then
+    chalk -t "[{blue GGPULL}] updating branch {cyan $sourceBranch}"
+    pull_rebase_branch "$sourceBranch"
+  elif [[ -n "$sourceBranchPath" ]]; then
+    # Git forbids fetching directly into a branch checked out in any worktree,
+    # so update it from inside that worktree instead.
     chalk -t "[{blue GGPULL}] updating worktree branch {cyan $sourceBranch}"
-    sourceBranchPath=$(git-worktree-branch-path "$sourceBranch")
-    (cd "$sourceBranchPath" && git pull --rebase origin "$sourceBranch")
+    (cd "$sourceBranchPath" && pull_rebase_branch "$sourceBranch")
   else
-    echo "using regular fetch origin"
-    # Fetch the latest changes from the remote
+    # Update both the remote-tracking ref and the local branch (fast-forward only)
+    # without switching to it or writing FETCH_HEAD.
     chalk -t "[{blue GGPULL}] fetching changes from remote {cyan $sourceBranch}"
-    git pull --rebase origin ${sourceBranch}
+    git fetch --no-write-fetch-head origin \
+      "+refs/heads/${sourceBranch}:refs/remotes/origin/${sourceBranch}" \
+      "refs/heads/${sourceBranch}:refs/heads/${sourceBranch}"
   fi
 
-  if (( $UPDATE_FLAG[(Ie)$1] )); then
-    chalk -t "[{blue GGPULL}] rebasing {blue.bold $destinationBranch} onto {green.bold $sourceBranch}"
-    # Rebase changes from current branch onto sourceBranch
-    git rebase $sourceBranch
-    chalk -t "[{green TEST}] rebase complete {green.bold $sourceBranch}"
+  if [[ -n "$isUpdate" && "$sourceBranch" != "$destinationBranch" ]]; then
+    chalk -t "[{blue GGPULL}] rebasing {blue.bold ${destinationBranch:-HEAD}} onto {green.bold $sourceBranch}"
+    git rebase "$sourceBranch"
+    chalk -t "[{green GGPULL}] rebase complete {green.bold $sourceBranch}"
   fi
 else
-  # Use the current branch as the source branch
   if [[ -z "$destinationBranch" ]]; then
-    chalk -t "[{red GGPULL}] {red branch not found} {cyan $destinationBranch}"
-    exit;
+    chalk -t "[{red GGPULL}] {red detached HEAD: cannot determine current branch}" >&2
+    exit 1
   fi
 
-  git pull --rebase origin ${destinationBranch}
+  pull_rebase_branch "$destinationBranch"
 fi
